@@ -2712,11 +2712,17 @@ app.post(['/api/ai/analyze', '/api/v1/analyze', '/api/ai/waste/analyze', '/api/v
   }
 });
 
-// GET /api/ai/history - Unified history of real user scans
+// GET /api/ai/history - Unified history of real user scans (lightweight list payload)
 app.get(['/api/ai/history', '/api/ai/unified/history', '/api/ai/waste/history', '/api/waste/history'], (req, res) => {
   const userId = req.query.userId as string | undefined;
-  const limit = req.query.limit ? parseInt(req.query.limit as string) : 50;
-  const list = db.listAiAnalyses(userId ? { userId, limit } : { limit });
+  const limit = req.query.limit ? parseInt(req.query.limit as string) : 20;
+  const list = db.listAiAnalyses(userId ? { userId, limit } : { limit }).map((a) => ({
+    ...a,
+    gradcam_image: undefined,
+    detected_objects: undefined,
+    probabilities: undefined,
+    image: (a.image && a.image.length < 250000) ? a.image : (a.gradcam_image && a.gradcam_image.length < 150000 ? a.gradcam_image : '')
+  }));
   return res.json({ analyses: list, total: list.length });
 });
 

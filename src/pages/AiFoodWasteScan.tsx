@@ -296,7 +296,7 @@ export default function AiFoodWasteScan() {
       if (!backendUrl) throw new Error('No backend');
       const [statsRes, histRes] = await Promise.all([
         fetch(`${backendUrl}/api/ai/stats`, { signal: AbortSignal.timeout(3000) }),
-        fetch(`${backendUrl}/api/ai/history?limit=15`, { signal: AbortSignal.timeout(3000) })
+        fetch(`${backendUrl}/api/ai/history?limit=8`, { signal: AbortSignal.timeout(3000) })
       ]);
 
       if (statsRes.ok) {
@@ -778,11 +778,10 @@ export default function AiFoodWasteScan() {
       } catch (storeErr) {
         console.warn('Analysis store save warning:', storeErr);
       }
-      try {
-        await fetchStatsAndHistory();
-      } catch (statsErr) {
+      // Refresh stats/history in background so UI displays the scan result immediately
+      void fetchStatsAndHistory().catch((statsErr) => {
         console.warn('Stats sync warning:', statsErr);
-      }
+      });
     };
 
     try {

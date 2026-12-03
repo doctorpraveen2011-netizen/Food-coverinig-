@@ -840,6 +840,7 @@ async function ensureTfReady(): Promise<void> {
 
 let mobileNetModelPromise: Promise<any> | null = null;
 let cocoSsdModelPromise: Promise<any> | null = null;
+let edgeCdnTimedOut = false;
 
 async function getMobileNetModel(): Promise<any> {
   if (typeof window === 'undefined') return null;
@@ -848,10 +849,12 @@ async function getMobileNetModel(): Promise<any> {
       try {
         await ensureTfReady();
         const mobilenet = await import('@tensorflow-models/mobilenet');
-        const model = await mobilenet.load({ version: 2, alpha: 1.0 });
+        const model = await mobilenet.load({ version: 2, alpha: 0.5 });
+        edgeCdnTimedOut = false;
         return model;
       } catch (e) {
         console.debug('[ClientAiEngine] MobileNet edge model load notice:', e);
+        edgeCdnTimedOut = true;
         return null;
       }
     })();
@@ -867,9 +870,11 @@ async function getCocoSsdModel(): Promise<any> {
         await ensureTfReady();
         const cocoSsd = await import('@tensorflow-models/coco-ssd');
         const model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+        edgeCdnTimedOut = false;
         return model;
       } catch (e) {
         console.debug('[ClientAiEngine] COCO-SSD edge detector load notice:', e);
+        edgeCdnTimedOut = true;
         return null;
       }
     })();
@@ -1047,14 +1052,23 @@ export class ClientAiEngine {
     let isNonWasteOod = false;
     let oodLabel = '';
 
-    // 1.5a: Edge MobileNet V2 + COCO-SSD Parallel Inference (bounded by 4.5s timeout so slow CDN never blocks UI)
+    // 1.5a: Edge MobileNet V2 (alpha 0.5) + COCO-SSD Parallel Inference (fast timeout so slow CDN never blocks UI)
     try {
+      const waitMs = edgeCdnTimedOut ? 150 : 1800;
       const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | null> =>
-        Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
+        Promise.race([
+          p,
+          new Promise<null>((resolve) =>
+            setTimeout(() => {
+              edgeCdnTimedOut = true;
+              resolve(null);
+            }, ms)
+          )
+        ]);
 
       const [mobilenetModel, cocoModel] = await Promise.all([
-        withTimeout(getMobileNetModel(), 4500),
-        withTimeout(getCocoSsdModel(), 4500)
+        withTimeout(getMobileNetModel(), waitMs),
+        withTimeout(getCocoSsdModel(), waitMs)
       ]);
 
       if (mobilenetModel && canvas) {
@@ -1079,7 +1093,8 @@ export class ClientAiEngine {
       }
 
       if (cocoModel && canvas) {
-        const detections = await cocoModel.detect(canvas, 8, 0.35);
+        const detections = await cocoModel.detect(canvas, 6, 0.35);
+        let cropDisambiguations = 0;
         for (const det of detections) {
           const cocoClass = (det.class || '').toLowerCase();
           if (COCO_IGNORED_CLASSES.has(cocoClass)) continue;
@@ -1094,16 +1109,17 @@ export class ClientAiEngine {
           let mappedCat = COCO_DIRECT_MAP[cocoClass] || '';
           let objConf = det.score;
 
-          // Disambiguate generic 'bottle' or 'cup' using cropped MobileNet V2 classification
-          if ((cocoClass === 'bottle' || cocoClass === 'cup' || !mappedCat) && mobilenetModel) {
+          // Disambiguate generic 'bottle' or 'cup' using cropped MobileNet V2 classification (capped at 2 crops for speed)
+          if ((cocoClass === 'bottle' || cocoClass === 'cup') && mobilenetModel && cropDisambiguations < 2) {
+            cropDisambiguations++;
             try {
               const cropCanvas = document.createElement('canvas');
-              cropCanvas.width = Math.max(64, w);
-              cropCanvas.height = Math.max(64, h);
+              cropCanvas.width = 224;
+              cropCanvas.height = 224;
               const cropCtx = cropCanvas.getContext('2d');
               if (cropCtx) {
-                cropCtx.drawImage(canvas, x, y, w, h, 0, 0, cropCanvas.width, cropCanvas.height);
-                const cropPreds = await mobilenetModel.classify(cropCanvas, 4);
+                cropCtx.drawImage(canvas, x, y, w, h, 0, 0, 224, 224);
+                const cropPreds = await mobilenetModel.classify(cropCanvas, 3);
                 for (const cp of cropPreds) {
                   const cm = matchImageNetClass(cp.className);
                   if (cm) {

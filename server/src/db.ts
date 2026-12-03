@@ -118,11 +118,36 @@ class Database {
     }
   }
 
+  private saveTimer: NodeJS.Timeout | null = null;
+  private isWriting = false;
+  private pendingWrite = false;
+
   private save() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.flushAsync();
+    }, 100);
+  }
+
+  private async flushAsync() {
+    if (this.isWriting) {
+      this.pendingWrite = true;
+      return;
+    }
+    this.isWriting = true;
     try {
-      fs.writeFileSync(DB_FILE, JSON.stringify(this.data, null, 2), 'utf-8');
+      await fs.promises.writeFile(DB_FILE, JSON.stringify(this.data), 'utf-8');
     } catch (err) {
       console.error('[DB] Error persisting database file:', err);
+    } finally {
+      this.isWriting = false;
+      if (this.pendingWrite) {
+        this.pendingWrite = false;
+        void this.flushAsync();
+      }
     }
   }
 
