@@ -376,6 +376,9 @@ export default function AiFoodWasteScan() {
   useEffect(() => {
     fetchMlStatus();
     fetchStatsAndHistory();
+    if (!backendUrl) {
+      ClientAiEngine.warmup();
+    }
     const interval = setInterval(fetchMlStatus, 15000);
     return () => clearInterval(interval);
   }, []);
@@ -433,7 +436,7 @@ export default function AiFoodWasteScan() {
     };
   }, []);
 
-  // Handle File Upload Select (NO AUTO ANALYZE)
+  // Handle File Upload Select (downscales oversized phone photos for fast upload & inference; NO AUTO ANALYZE)
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -443,14 +446,41 @@ export default function AiFoodWasteScan() {
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setSelectedImage(event.target?.result as string);
+    const applySelectedDataUrl = (dataUrl: string) => {
+      setSelectedImage(dataUrl);
       setFilename(file.name);
       setCaptureSource(e.target === cameraMobileInputRef.current ? 'camera_capture' : 'manual_upload');
       setResult(null);
       setErrorState(null);
       setViewMode('original');
+    };
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const rawDataUrl = event.target?.result as string;
+      if (!rawDataUrl) return;
+
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 800;
+        if (img.width <= maxDim && img.height <= maxDim && rawDataUrl.length < 450000) {
+          applySelectedDataUrl(rawDataUrl);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(64, Math.round(img.width * scale));
+        canvas.height = Math.max(64, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          applySelectedDataUrl(canvas.toDataURL('image/jpeg', 0.86));
+        } else {
+          applySelectedDataUrl(rawDataUrl);
+        }
+      };
+      img.onerror = () => applySelectedDataUrl(rawDataUrl);
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
     e.target.value = '';

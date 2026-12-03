@@ -758,6 +758,15 @@ class AIRouter:
         self.waste_classifier = WasteClassifier()
         self.freshness_classifier = FreshnessClassifier()
         self.vision_detector = get_vision_detector()
+        # Warm up classifier CUDA kernels once at startup
+        try:
+            with torch.inference_mode():
+                dummy = torch.zeros((1, 3, INPUT_SIZE, INPUT_SIZE), device=device)
+                _ = self.waste_classifier.model(dummy)
+                _ = self.freshness_classifier.model(dummy)
+                _ = self.food_inspector.model(dummy)
+        except Exception:
+            pass
         print(f"[ML-Router] Waste Classes: {self.waste_classifier.classes}")
         print(f"[ML-Router] Freshness Classes: {self.freshness_classifier.classes}")
         print(f"[ML-Router] Vision Detector: Faster R-CNN (MobileNetV3) Ready")
@@ -893,7 +902,22 @@ class AIRouter:
 
         # If primary object is whole fruit (detected by Faster R-CNN or ImageNet FoodInspector), check freshness
         is_coco_fruit = primary_obj.get("detector_category") in ["apple", "banana", "orange"]
-        inspect_auto = self.food_inspector.check_is_fruit(pil_img) if not is_coco_fruit else {"is_fruit": True, "fruit_conf": 1.0}
+        confident_non_food = (
+            not primary_obj.get("low_confidence")
+            and not primary_obj.get("is_food")
+            and primary_obj.get("confidence", 0.0) >= 0.70
+            and primary_obj.get("predicted_class") in {
+                "metal_cans", "plastic_bottles", "plastic_bags", "paper_waste",
+                "wood_waste", "ewaste", "glass_containers", "textiles_fabric_waste"
+            }
+        )
+        if is_coco_fruit:
+            inspect_auto = {"is_fruit": True, "fruit_conf": 1.0}
+        elif confident_non_food:
+            inspect_auto = {"is_fruit": False, "fruit_conf": 0.0}
+        else:
+            inspect_auto = self.food_inspector.check_is_fruit(pil_img)
+
         if is_coco_fruit or (inspect_auto["is_fruit"] and inspect_auto["fruit_conf"] >= 0.65):
             fresh_res = self.freshness_classifier.predict(pil_img)
             fresh_res["quality_details"] = quality_check

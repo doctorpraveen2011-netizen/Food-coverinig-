@@ -474,11 +474,20 @@ const IMAGENET_WASTE_MAP: Record<string, { category: string; confidenceBoost: nu
   'mashed potato': { category: 'organic_food_waste', confidenceBoost: 0.90, isFood: true },
   'waffle': { category: 'organic_food_waste', confidenceBoost: 0.90, isFood: true },
   'trifle': { category: 'organic_food_waste', confidenceBoost: 0.88, isFood: true },
+  'wooden spoon': { category: 'wood_timber_scrap', confidenceBoost: 0.90, isFood: false },
   'lumber': { category: 'wood_timber_scrap', confidenceBoost: 0.92, isFood: false },
   'timber': { category: 'wood_timber_scrap', confidenceBoost: 0.92, isFood: false },
   'wood': { category: 'wood_timber_scrap', confidenceBoost: 0.88, isFood: false },
+  'barrel': { category: 'wood_timber_scrap', confidenceBoost: 0.85, isFood: false },
   'leaf': { category: 'leaf_garden_waste', confidenceBoost: 0.90, isFood: false },
   'fern': { category: 'leaf_garden_waste', confidenceBoost: 0.90, isFood: false },
+  'pot': { category: 'metal_cans_tins', confidenceBoost: 0.84, isFood: false },
+  'frying pan': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
+  'wok': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
+  'kettle': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
+  'teapot': { category: 'metal_cans_tins', confidenceBoost: 0.85, isFood: false },
+  'milk can': { category: 'metal_cans_tins', confidenceBoost: 0.95, isFood: false },
+  'ashcan': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
   'cocktail shaker': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
 
   // Vegetables / Greens (Biodegradable)
@@ -870,6 +879,14 @@ async function getCocoSsdModel(): Promise<any> {
 
 export class ClientAiEngine {
   /**
+   * Pre-warms edge TensorFlow.js models in background so inference is instant on click.
+   */
+  public static warmup(): void {
+    void getMobileNetModel();
+    void getCocoSsdModel();
+  }
+
+  /**
    * Run client-side AI deep learning vision analysis with MobileNet neural perception,
    * "inch-by-inch" dense spatial grid localization, and verified disposal stream mapping.
    */
@@ -1030,11 +1047,14 @@ export class ClientAiEngine {
     let isNonWasteOod = false;
     let oodLabel = '';
 
-    // 1.5a: Edge MobileNet V2 + COCO-SSD Parallel Inference
+    // 1.5a: Edge MobileNet V2 + COCO-SSD Parallel Inference (bounded by 4.5s timeout so slow CDN never blocks UI)
     try {
+      const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | null> =>
+        Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
+
       const [mobilenetModel, cocoModel] = await Promise.all([
-        getMobileNetModel(),
-        getCocoSsdModel()
+        withTimeout(getMobileNetModel(), 4500),
+        withTimeout(getCocoSsdModel(), 4500)
       ]);
 
       if (mobilenetModel && canvas) {
@@ -1664,7 +1684,7 @@ export class ClientAiEngine {
     let textileClothCount = 0;
     let medicalMaskCount = 0;
 
-    const step = 2;
+    const step = imgW > 320 ? 3 : 2;
 
     for (let y = startY; y < endY; y += step) {
       for (let x = startX; x < endX; x += step) {

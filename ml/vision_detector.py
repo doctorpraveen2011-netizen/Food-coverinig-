@@ -194,6 +194,19 @@ class WasteVisionDetector:
         self.detection_threshold = 0.35
         self.classification_threshold = 0.48
 
+        # Warm up CUDA kernels so first live request is instantaneous
+        try:
+            with torch.inference_mode():
+                dummy_det = torch.zeros((3, 320, 320), device=self.device)
+                _ = self.detector([dummy_det])
+                dummy_cls = torch.zeros((1, 3, 224, 224), device=self.device)
+                if self.classifier is not None:
+                    _ = self.classifier(dummy_cls)
+                if self.semantic_model is not None:
+                    _ = self.semantic_model(dummy_cls)
+        except Exception:
+            pass
+
     def _load_waste_classifier(self) -> Optional[nn.Module]:
         candidates = [WASTE_DIR / "waste_model.pth", MODELS_DIR / "waste_classifier_best.pth"]
         existing = [p for p in candidates if p.exists()]
@@ -227,12 +240,20 @@ class WasteVisionDetector:
     def detect_and_classify(self, pil_img: Image.Image, filename: str = "") -> Dict[str, Any]:
         """
         Runs full two-stage vision analysis:
-        1. Multi-object detection
+        1. Multi-object detection (on <= 640px working copy for high speed)
         2. Region-of-interest cropping and material classification
         3. Multi-object aggregation and segregation guidance
         """
-        width, height = pil_img.size
-        img_tensor = transforms.functional.to_tensor(pil_img.convert("RGB")).to(self.device)
+        orig_w, orig_h = pil_img.size
+        rgb_orig = pil_img.convert("RGB")
+        if max(orig_w, orig_h) > 640:
+            work_img = rgb_orig.copy()
+            work_img.thumbnail((640, 640), Image.BILINEAR)
+        else:
+            work_img = rgb_orig
+
+        width, height = work_img.size
+        img_tensor = transforms.functional.to_tensor(work_img).to(self.device)
 
         # Stage 1: Detector inference
         predictions = self.detector([img_tensor])[0]
@@ -273,7 +294,7 @@ class WasteVisionDetector:
                 continue
 
             # Crop region for fine-grained classification
-            crop = pil_img.crop((x1, y1, x2, y2))
+            crop = work_img.crop((x1, y1, x2, y2))
             crop_meta = self._classify_crop(crop, category_name)
 
             detected_objects.append({
@@ -298,51 +319,52 @@ class WasteVisionDetector:
                 "low_confidence": crop_meta["low_confidence"]
             })
 
-        # Full-image + regional tile analysis when Faster R-CNN found 0 foreground waste objects
+        # Full-image + conditional regional tile analysis when Faster R-CNN found 0 foreground waste objects
         if not detected_objects:
-            full_meta = self._classify_crop(pil_img, "general")
+            full_meta = self._classify_crop(work_img, "general")
 
-            # Check 4 spatial quadrants to catch multi-object / mixed-waste scenes without COCO boxes
-            quadrant_coords = [
-                (0, 0, width // 2, height // 2),
-                (width // 2, 0, width, height // 2),
-                (0, height // 2, width // 2, height),
-                (width // 2, height // 2, width, height),
-            ]
+            # Fast path: if full-image model is already highly confident on a single specimen, skip redundant 4-tile neural passes
             candidate_crops = []
-            for tx1, ty1, tx2, ty2 in quadrant_coords:
-                t_w = tx2 - tx1
-                t_h = ty2 - ty1
-                if t_w < 32 or t_h < 32:
-                    continue
-                tile_crop = pil_img.crop((tx1, ty1, tx2, ty2))
-                arr_t = np.array(tile_crop.convert("RGB"))
-                t_std = float(np.mean([np.std(arr_t[:, :, 0]), np.std(arr_t[:, :, 1]), np.std(arr_t[:, :, 2])]))
-                if t_std < 8.0:
-                    continue
-                meta = self._classify_crop(tile_crop, "tiled_region")
-                if not meta.get("low_confidence") and meta["confidence"] >= 0.70:
-                    candidate_crops.append({
-                        "id": f"obj_{len(candidate_crops) + 1}",
-                        "label": meta["display_name"],
-                        "detector_category": "regional_tile",
-                        "predicted_class": meta.get("predicted_class", "general"),
-                        "confidence": round(meta["confidence"], 4),
-                        "confidence_pct": f"{round(meta['confidence'] * 100, 1)}%",
-                        "bbox": [tx1, ty1, t_w, t_h],
-                        "bbox_norm": [
-                            round(tx1 / width, 4),
-                            round(ty1 / height, 4),
-                            round(t_w / width, 4),
-                            round(t_h / height, 4)
-                        ],
-                        "category": meta["category"],
-                        "waste_group": meta["waste_group"],
-                        "processing_type": meta["processing_type"],
-                        "recommendation": meta["recommendation"],
-                        "is_food": meta["is_food"],
-                        "low_confidence": meta["low_confidence"]
-                    })
+            if full_meta.get("low_confidence") or full_meta.get("confidence", 0.0) < 0.88:
+                quadrant_coords = [
+                    (0, 0, width // 2, height // 2),
+                    (width // 2, 0, width, height // 2),
+                    (0, height // 2, width // 2, height),
+                    (width // 2, height // 2, width, height),
+                ]
+                for tx1, ty1, tx2, ty2 in quadrant_coords:
+                    t_w = tx2 - tx1
+                    t_h = ty2 - ty1
+                    if t_w < 32 or t_h < 32:
+                        continue
+                    tile_crop = work_img.crop((tx1, ty1, tx2, ty2))
+                    arr_t = np.array(tile_crop)
+                    t_std = float(np.mean([np.std(arr_t[:, :, 0]), np.std(arr_t[:, :, 1]), np.std(arr_t[:, :, 2])]))
+                    if t_std < 8.0:
+                        continue
+                    meta = self._classify_crop(tile_crop, "tiled_region")
+                    if not meta.get("low_confidence") and meta["confidence"] >= 0.70:
+                        candidate_crops.append({
+                            "id": f"obj_{len(candidate_crops) + 1}",
+                            "label": meta["display_name"],
+                            "detector_category": "regional_tile",
+                            "predicted_class": meta.get("predicted_class", "general"),
+                            "confidence": round(meta["confidence"], 4),
+                            "confidence_pct": f"{round(meta['confidence'] * 100, 1)}%",
+                            "bbox": [tx1, ty1, t_w, t_h],
+                            "bbox_norm": [
+                                round(tx1 / width, 4),
+                                round(ty1 / height, 4),
+                                round(t_w / width, 4),
+                                round(t_h / height, 4)
+                            ],
+                            "category": meta["category"],
+                            "waste_group": meta["waste_group"],
+                            "processing_type": meta["processing_type"],
+                            "recommendation": meta["recommendation"],
+                            "is_food": meta["is_food"],
+                            "low_confidence": meta["low_confidence"]
+                        })
 
             distinct_tile_classes = set(c.get("predicted_class") for c in candidate_crops)
             # Only use tiled multi-object boxes if tiles reveal multiple distinct materials OR full image is uncertain while a tile is confident
