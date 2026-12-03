@@ -11,10 +11,15 @@ export default function BackendStatusBadge() {
   const [isConnected, setIsConnected] = useState(false);
 
   useEffect(() => {
-    const url = getBackendUrl();
-    setCurrentUrl(url);
-    setInputUrl(localStorage.getItem('fc_backend_url') || url || '');
-    setIsConnected(Boolean(url));
+    const syncUrl = () => {
+      const url = getBackendUrl();
+      setCurrentUrl(url);
+      setInputUrl(localStorage.getItem('fc_backend_url') || url || '');
+      setIsConnected(Boolean(url));
+    };
+    syncUrl();
+    window.addEventListener('fc_backend_url_changed', syncUrl);
+    return () => window.removeEventListener('fc_backend_url_changed', syncUrl);
   }, []);
 
   const handleTestAndSave = async (e: React.FormEvent) => {
@@ -34,18 +39,18 @@ export default function BackendStatusBadge() {
 
     try {
       const res = await fetch(`${clean}/api/v1/ml/status`, { signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         setCustomBackendUrl(clean);
         setCurrentUrl(clean);
         setIsConnected(true);
         setTestResult({ success: true, message: 'Connected to live cloud backend! Reloading in 1s...' });
         setTimeout(() => window.location.reload(), 1200);
       } else {
-        setCustomBackendUrl(clean);
-        setCurrentUrl(clean);
-        setIsConnected(true);
-        setTestResult({ success: true, message: 'URL saved! Server returned HTTP ' + res.status });
-        setTimeout(() => window.location.reload(), 1200);
+        setTestResult({
+          success: false,
+          message: `Invalid backend endpoint (HTTP ${res.status}). Leave blank to use built-in Edge AI.`
+        });
       }
     } catch (err: any) {
       setTestResult({

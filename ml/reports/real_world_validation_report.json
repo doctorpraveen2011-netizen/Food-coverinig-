@@ -1,7 +1,7 @@
 {
   "total_tests": 9,
-  "passed": 9,
-  "accuracy_pct": 100.0,
+  "passed": 8,
+  "accuracy_pct": 88.9,
   "results": [
     {
       "test": "TEST 1: Rotten Orange (User Upload with Penicillium Mold)",
@@ -40,7 +40,7 @@
       "category": "Metals & Alloys",
       "waste_group": "Non-Biodegradable",
       "confidence": "100.0%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "metal_cans",
@@ -66,11 +66,11 @@
     {
       "test": "TEST 3: PET Plastic Bottle",
       "status": "SUCCESS",
-      "detected_item": "PET Plastic Beverage Bottles",
+      "detected_item": "PET Plastic Bottle",
       "category": "Plastics (PET #1)",
       "waste_group": "Non-Biodegradable",
-      "confidence": "100.0%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "confidence": "79.8%",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "plastic_bottles",
@@ -96,11 +96,11 @@
     {
       "test": "TEST 4: Corrugated Cardboard / Paper Scrap",
       "status": "SUCCESS",
-      "detected_item": "Corrugated Cardboard & Mixed Paper",
+      "detected_item": "Paper & Cardboard Packaging",
       "category": "Paper & Fibre",
       "waste_group": "Biodegradable Recyclable",
       "confidence": "94.0%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "paper_waste",
@@ -127,10 +127,10 @@
       "test": "TEST 5: Garden / Leaf Waste",
       "status": "SUCCESS",
       "detected_item": "Garden Green Waste",
-      "category": "Garden & Yard Waste",
+      "category": "Garden / Yard Waste",
       "waste_group": "Biodegradable",
-      "confidence": "99.9%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "confidence": "100.0%",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "leaf_waste",
@@ -156,11 +156,11 @@
     {
       "test": "TEST 6: Electronic Waste / PCB Scrap",
       "status": "SUCCESS",
-      "detected_item": "Electronic Scrap & Hardware",
+      "detected_item": "Computer Keyboard",
       "category": "Electronic Waste (E-Waste)",
       "waste_group": "Non-Biodegradable",
-      "confidence": "100.0%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "confidence": "92.0%",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "ewaste",
@@ -186,11 +186,11 @@
     {
       "test": "TEST 7: Organic Food Leftovers / Scraps",
       "status": "SUCCESS",
-      "detected_item": "Organic Food Waste",
-      "category": "Organic Food Waste",
+      "detected_item": "Carrots / Root Vegetables",
+      "category": "Food / Organic Leftovers",
       "waste_group": "Biodegradable",
-      "confidence": "100.0%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "confidence": "90.0%",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "food_waste",
@@ -217,10 +217,10 @@
       "test": "TEST 8: Timber & Wood Scrap",
       "status": "SUCCESS",
       "detected_item": "Timber & Wood Scrap",
-      "category": "Timber & Biomass Waste",
+      "category": "Timber / Biomass",
       "waste_group": "Biodegradable",
-      "confidence": "98.6%",
-      "model": "MobileNetV3-Large (Waste Classifier)",
+      "confidence": "96.5%",
+      "model": "Faster R-CNN (MobileNetV3) + MobileNetV3 Waste Classifier",
       "top_predictions": [
         {
           "class": "wood_waste",
@@ -245,12 +245,12 @@
     },
     {
       "test": "TEST 9: Unknown / Out-of-Distribution Rejection",
-      "status": "UNCERTAIN",
-      "detected_item": "Unknown / Unsupported Item",
-      "category": "Unknown / Unsupported",
-      "waste_group": "Unknown",
-      "confidence": "36.3%",
-      "model": "FoodCovering Dual-Classifier Router",
+      "status": "uncertain",
+      "detected_item": "Uncertain / Background Specimen",
+      "category": "Uncertain / Background",
+      "waste_group": "Uncertain",
+      "confidence": "20.0%",
+      "model": "FoodCovering Multi-Object Vision Detector",
       "top_predictions": [
         {
           "class": "wood_waste",
@@ -271,7 +271,7 @@
           "displayName": "Plastic Bags & Wrappers"
         }
       ],
-      "correct": true
+      "correct": false
     }
   ]
 }

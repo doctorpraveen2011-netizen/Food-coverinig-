@@ -85,7 +85,7 @@ import {
 } from 'recharts';
 import { useAuthStore } from '../store/useAuthStore';
 import { useAnalysisStore } from '../store/useAnalysisStore';
-import { getBackendUrl, testBackendConnection, setCustomBackendUrl } from '../utils/apiConfig';
+import { getBackendUrl, testBackendConnection, setCustomBackendUrl, isLocalhost } from '../utils/apiConfig';
 import { SensorTelemetryPanel } from '../components/scanner/SensorTelemetryPanel';
 import { ClientAiEngine, WASTE_TAXONOMY, type SpatialGridCell, type DetectedVisionObject } from '../utils/clientAiEngine';
 import { SUPPORTED_LANGUAGES, type SupportedLanguage, translateScanResult } from '../utils/aiTranslations';
@@ -830,47 +830,58 @@ export default function AiFoodWasteScan() {
               return;
             }
           } else {
-            // Backend returned 4xx or 5xx: extract real exception
-            const errData = await res.json().catch(() => ({}));
-            const errCode = errData?.error_code || (res.status === 503 ? 'BACKEND_UNAVAILABLE' : res.status === 415 ? 'UNSUPPORTED_FORMAT' : 'INFERENCE_FAILED');
-            const errMsg = errData?.error || errData?.message || `Inference server returned status ${res.status}`;
-            const errDetails = errData?.details || '';
-            console.error('[REAL BACKEND EXCEPTION]', errCode, errMsg, errDetails);
+            // If a static host or misconfigured remote URL returns 404/405/non-JSON, clear it and fall back to ClientAiEngine
+            const contentType = res.headers.get('content-type') || '';
+            if (!isLocalhost() && (res.status === 404 || res.status === 405 || !contentType.includes('application/json'))) {
+              console.warn(`[Backend Fallback] Remote URL ${backendUrl} returned HTTP ${res.status}; falling back to Edge Neural Engine.`);
+              setCustomBackendUrl('');
+            } else {
+              // Backend returned 4xx or 5xx: extract real exception
+              const errData = await res.json().catch(() => ({}));
+              const errCode = errData?.error_code || (res.status === 503 ? 'BACKEND_UNAVAILABLE' : res.status === 415 ? 'UNSUPPORTED_FORMAT' : 'INFERENCE_FAILED');
+              const errMsg = errData?.error || errData?.message || `Inference server returned status ${res.status}`;
+              const errDetails = errData?.details || '';
+              console.error('[REAL BACKEND EXCEPTION]', errCode, errMsg, errDetails);
+              setErrorState({
+                type: 'server',
+                code: errCode,
+                title: errCode === 'BACKEND_UNAVAILABLE' ? 'BACKEND SERVICE UNAVAILABLE'
+                     : errCode === 'MODEL_NOT_LOADED' ? 'AI MODEL NOT LOADED'
+                     : errCode === 'UNSUPPORTED_FORMAT' ? 'UNSUPPORTED IMAGE FORMAT'
+                     : errCode === 'INVALID_IMAGE' ? 'INVALID IMAGE FILE'
+                     : 'INFERENCE FAILED',
+                message: errMsg,
+                details: errDetails,
+                suggestions: errCode === 'BACKEND_UNAVAILABLE' ? [
+                  'Ensure Python PyTorch ML service on port 5001 is active: python ml/serve.py',
+                  'Ensure Node server on port 5000 is active: npm run server'
+                ] : errCode === 'UNSUPPORTED_FORMAT' ? [
+                  'Accepted image formats: JPEG, JPG, PNG, WEBP.'
+                ] : [
+                  'Check backend terminal logs on port 5000 / 5001 for traceback details.'
+                ]
+              });
+              return;
+            }
+          }
+        } catch (serverErr: any) {
+          if (!isLocalhost()) {
+            console.warn('[Backend Fallback] Remote backend unreachable; falling back to Edge Neural Engine:', serverErr?.message);
+          } else {
+            console.error('[REAL BACKEND CONNECTION ERROR]', serverErr);
             setErrorState({
               type: 'server',
-              code: errCode,
-              title: errCode === 'BACKEND_UNAVAILABLE' ? 'BACKEND SERVICE UNAVAILABLE'
-                   : errCode === 'MODEL_NOT_LOADED' ? 'AI MODEL NOT LOADED'
-                   : errCode === 'UNSUPPORTED_FORMAT' ? 'UNSUPPORTED IMAGE FORMAT'
-                   : errCode === 'INVALID_IMAGE' ? 'INVALID IMAGE FILE'
-                   : 'INFERENCE FAILED',
-              message: errMsg,
-              details: errDetails,
-              suggestions: errCode === 'BACKEND_UNAVAILABLE' ? [
-                'Ensure Python PyTorch ML service on port 5001 is active: python ml/serve.py',
-                'Ensure Node server on port 5000 is active: npm run server'
-              ] : errCode === 'UNSUPPORTED_FORMAT' ? [
-                'Accepted image formats: JPEG, JPG, PNG, WEBP.'
-              ] : [
-                'Check backend terminal logs on port 5000 / 5001 for traceback details.'
+              code: 'BACKEND_UNAVAILABLE',
+              title: 'BACKEND SERVICE UNAVAILABLE',
+              message: `Could not connect to backend at ${backendUrl}: ${serverErr?.message || serverErr}`,
+              details: String(serverErr),
+              suggestions: [
+                'Ensure Node backend on port 5000 is running (npm run server)',
+                'Ensure PyTorch ML service on port 5001 is running (python ml/serve.py)'
               ]
             });
             return;
           }
-        } catch (serverErr: any) {
-          console.error('[REAL BACKEND CONNECTION ERROR]', serverErr);
-          setErrorState({
-            type: 'server',
-            code: 'BACKEND_UNAVAILABLE',
-            title: 'BACKEND SERVICE UNAVAILABLE',
-            message: `Could not connect to backend at ${backendUrl}: ${serverErr?.message || serverErr}`,
-            details: String(serverErr),
-            suggestions: [
-              'Ensure Node backend on port 5000 is running (npm run server)',
-              'Ensure PyTorch ML service on port 5001 is running (python ml/serve.py)'
-            ]
-          });
-          return;
         }
       }
 

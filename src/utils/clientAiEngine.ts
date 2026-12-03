@@ -467,7 +467,19 @@ const IMAGENET_WASTE_MAP: Record<string, { category: string; confidenceBoost: nu
   'blueberry': { category: 'apple_produce_waste', confidenceBoost: 0.90, isFood: true },
   'raspberry': { category: 'apple_produce_waste', confidenceBoost: 0.90, isFood: true },
   'avocado': { category: 'vegetable_peels_greens', confidenceBoost: 0.90, isFood: true },
-  'coconut': { category: 'paper_cardboard_waste', confidenceBoost: 0.88, isFood: true },
+  'coconut': { category: 'organic_food_waste', confidenceBoost: 0.88, isFood: true },
+  'plate': { category: 'organic_food_waste', confidenceBoost: 0.85, isFood: true },
+  'soup bowl': { category: 'organic_food_waste', confidenceBoost: 0.88, isFood: true },
+  'guacamole': { category: 'organic_food_waste', confidenceBoost: 0.92, isFood: true },
+  'mashed potato': { category: 'organic_food_waste', confidenceBoost: 0.90, isFood: true },
+  'waffle': { category: 'organic_food_waste', confidenceBoost: 0.90, isFood: true },
+  'trifle': { category: 'organic_food_waste', confidenceBoost: 0.88, isFood: true },
+  'lumber': { category: 'wood_timber_scrap', confidenceBoost: 0.92, isFood: false },
+  'timber': { category: 'wood_timber_scrap', confidenceBoost: 0.92, isFood: false },
+  'wood': { category: 'wood_timber_scrap', confidenceBoost: 0.88, isFood: false },
+  'leaf': { category: 'leaf_garden_waste', confidenceBoost: 0.90, isFood: false },
+  'fern': { category: 'leaf_garden_waste', confidenceBoost: 0.90, isFood: false },
+  'cocktail shaker': { category: 'metal_cans_tins', confidenceBoost: 0.88, isFood: false },
 
   // Vegetables / Greens (Biodegradable)
   'broccoli': { category: 'vegetable_peels_greens', confidenceBoost: 0.95, isFood: true },
@@ -768,13 +780,64 @@ function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
   return [h, s, v];
 }
 
+const NON_WASTE_OOD_CLASSES = new Set([
+  'web site', 'website', 'scoreboard', 'crossword puzzle', 'comic book',
+  'book jacket', 'analog clock', 'digital clock'
+]);
+
+const COCO_IGNORED_CLASSES = new Set([
+  'person', 'chair', 'couch', 'bed', 'dining table', 'toilet', 'sink',
+  'refrigerator', 'oven', 'bench', 'car', 'motorcycle', 'bus', 'train',
+  'truck', 'boat', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow',
+  'traffic light', 'fire hydrant', 'stop sign', 'parking meter'
+]);
+
+const COCO_DIRECT_MAP: Record<string, string> = {
+  'banana': 'banana_waste',
+  'apple': 'apple_produce_waste',
+  'orange': 'citrus_fruit_waste',
+  'broccoli': 'vegetable_peels_greens',
+  'carrot': 'citrus_fruit_waste',
+  'sandwich': 'fast_food_junk_food',
+  'pizza': 'fast_food_junk_food',
+  'hot dog': 'fast_food_junk_food',
+  'donut': 'organic_food_waste',
+  'cake': 'organic_food_waste',
+  'bowl': 'organic_food_waste',
+  'potted plant': 'leaf_garden_waste',
+  'cell phone': 'electronic_ewaste',
+  'laptop': 'electronic_ewaste',
+  'mouse': 'electronic_ewaste',
+  'keyboard': 'electronic_ewaste',
+  'remote': 'electronic_ewaste',
+  'tv': 'electronic_ewaste',
+  'book': 'paper_cardboard_waste',
+  'backpack': 'textiles_fabric_waste',
+  'handbag': 'textiles_fabric_waste',
+  'suitcase': 'textiles_fabric_waste',
+  'wine glass': 'glass_containers'
+};
+
+let tfReadyPromise: Promise<void> | null = null;
+async function ensureTfReady(): Promise<void> {
+  if (!tfReadyPromise) {
+    tfReadyPromise = (async () => {
+      const tf = await import('@tensorflow/tfjs');
+      await tf.ready();
+    })();
+  }
+  return tfReadyPromise;
+}
+
 let mobileNetModelPromise: Promise<any> | null = null;
+let cocoSsdModelPromise: Promise<any> | null = null;
 
 async function getMobileNetModel(): Promise<any> {
   if (typeof window === 'undefined') return null;
   if (!mobileNetModelPromise) {
     mobileNetModelPromise = (async () => {
       try {
+        await ensureTfReady();
         const mobilenet = await import('@tensorflow-models/mobilenet');
         const model = await mobilenet.load({ version: 2, alpha: 1.0 });
         return model;
@@ -785,6 +848,24 @@ async function getMobileNetModel(): Promise<any> {
     })();
   }
   return mobileNetModelPromise;
+}
+
+async function getCocoSsdModel(): Promise<any> {
+  if (typeof window === 'undefined') return null;
+  if (!cocoSsdModelPromise) {
+    cocoSsdModelPromise = (async () => {
+      try {
+        await ensureTfReady();
+        const cocoSsd = await import('@tensorflow-models/coco-ssd');
+        const model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+        return model;
+      } catch (e) {
+        console.debug('[ClientAiEngine] COCO-SSD edge detector load notice:', e);
+        return null;
+      }
+    })();
+  }
+  return cocoSsdModelPromise;
 }
 
 export class ClientAiEngine {
@@ -941,58 +1022,163 @@ export class ClientAiEngine {
     }
 
     // -----------------------------------------------------------------------
-    // STEP 1.5: NEURAL DEEP LEARNING INFERENCE & FILENAME SEMANTIC PRIORS
+    // STEP 1.5: MULTI-MODEL EDGE DEEP LEARNING (COCO-SSD + MOBILENET V2)
     // -----------------------------------------------------------------------
     let neuralPredictions: Array<{ className: string; probability: number }> = [];
     const neuralCategoryPriors: Record<string, number> = {};
+    const cocoObjects: DetectedVisionObject[] = [];
+    let isNonWasteOod = false;
+    let oodLabel = '';
 
-    // 1.5a: Filename Semantic Prior Extraction (for uploaded/scanned files)
-    if (options.filename) {
-      const fn = options.filename.toLowerCase();
-      const filenameKeywords: Array<{ keywords: string[]; category: string }> = [
-        { keywords: ['burger', 'fries', 'french_fries', 'junk_food', 'junkfood', 'fast_food', 'fastfood', 'fry', 'nugget', 'pizza', 'hotdog', 'sandwich', 'fried_chicken', 'snack'], category: 'fast_food_junk_food' },
-        { keywords: ['plastic_bottle', 'water_bottle', 'pet_bottle', 'pop_bottle', 'soda_bottle', 'drink_bottle'], category: 'plastic_bottles' },
-        { keywords: ['beer_can', 'soda_can', 'tin_can', 'aluminum_can', 'beverage_can', 'coke_can', 'metal_can', 'aluminum_foil', 'tin_foil'], category: 'metal_cans_tins' },
-        { keywords: ['plastic_bag', 'carrier_bag', 'grocery_bag', 'garbage_bag', 'film_wrapper', 'polyethylene'], category: 'plastic_bags_wrappers' },
-        { keywords: ['plastic_container', 'plastic_tub', 'plastic_crate', 'takeout_box'], category: 'rigid_plastic_containers' },
-        { keywords: ['cardboard_box', 'cardboard', 'carton', 'paper_box', 'kraft_paper', 'envelope'], category: 'paper_cardboard_waste' },
-        { keywords: ['glass_bottle', 'wine_bottle', 'beer_bottle', 'glass_jar', 'mason_jar'], category: 'glass_containers' },
-        { keywords: ['styrofoam', 'thermacol', 'foam_cup', 'foam_box', 'eps_foam'], category: 'styrofoam_foam' },
-        { keywords: ['ewaste', 'cellphone', 'laptop', 'computer_mouse', 'keyboard', 'charger_cable', 'electronic'], category: 'electronic_ewaste' },
-        { keywords: ['battery', 'chemical_bottle', 'bleach', 'spray_can', 'aerosol'], category: 'hazardous_chemical' },
-        { keywords: ['tetra_pak', 'tetrapak', 'juice_box'], category: 'composite_packaging' },
-        { keywords: ['cloth', 'textile', 'fabric', 'shirt', 'sock', 'jean', 'denim'], category: 'textiles_fabric_waste' },
-        { keywords: ['surgical_mask', 'medical_mask', 'syringe', 'bandage', 'diaper'], category: 'medical_sanitary_waste' },
-        { keywords: ['banana'], category: 'banana_waste' },
-        { keywords: ['orange', 'citrus', 'lemon', 'lime', 'mango', 'papaya', 'carrot', 'pumpkin'], category: 'citrus_fruit_waste' },
-        { keywords: ['apple', 'tomato', 'strawberry', 'grape', 'watermelon', 'berry', 'fruit'], category: 'apple_produce_waste' },
-        { keywords: ['vegetable', 'greens', 'lettuce', 'cabbage', 'cucumber', 'spinach', 'broccoli', 'onion', 'garlic'], category: 'vegetable_peels_greens' },
-        { keywords: ['leaf', 'garden_waste', 'yard_waste', 'foliage', 'plant_scrap'], category: 'leaf_garden_waste' },
-        { keywords: ['food_waste', 'cooked_food', 'leftover', 'meal', 'bread', 'rice', 'curry', 'pasta', 'noodle', 'bakery', 'cake', 'chicken', 'egg', 'fish', 'meat', 'potato', 'soup'], category: 'organic_food_waste' }
-      ];
-
-      for (const item of filenameKeywords) {
-        if (item.keywords.some((kw) => fn.includes(kw))) {
-          neuralCategoryPriors[item.category] = (neuralCategoryPriors[item.category] || 0) + 1.25;
-          break;
-        }
-      }
-    }
-
-    // 1.5b: Edge MobileNet Deep Learning Classifier
+    // 1.5a: Edge MobileNet V2 + COCO-SSD Parallel Inference
     try {
-      const model = await getMobileNetModel();
-      if (model && canvas) {
-        neuralPredictions = await model.classify(canvas, 6);
+      const [mobilenetModel, cocoModel] = await Promise.all([
+        getMobileNetModel(),
+        getCocoSsdModel()
+      ]);
+
+      if (mobilenetModel && canvas) {
+        neuralPredictions = await mobilenetModel.classify(canvas, 6);
+        const topPred = neuralPredictions[0];
+        if (topPred) {
+          const topLower = topPred.className.toLowerCase();
+          for (const ood of NON_WASTE_OOD_CLASSES) {
+            if (topLower.includes(ood) && topPred.probability >= 0.30) {
+              isNonWasteOod = true;
+              oodLabel = topPred.className.split(',')[0];
+              break;
+            }
+          }
+        }
         for (const pred of neuralPredictions) {
           const match = matchImageNetClass(pred.className);
           if (match) {
-            neuralCategoryPriors[match.category] = (neuralCategoryPriors[match.category] || 0) + pred.probability * match.confidenceBoost;
+            neuralCategoryPriors[match.category] = (neuralCategoryPriors[match.category] || 0) + pred.probability * match.confidenceBoost * 1.4;
+          }
+        }
+      }
+
+      if (cocoModel && canvas) {
+        const detections = await cocoModel.detect(canvas, 8, 0.35);
+        for (const det of detections) {
+          const cocoClass = (det.class || '').toLowerCase();
+          if (COCO_IGNORED_CLASSES.has(cocoClass)) continue;
+
+          const [bx, by, bw, bh] = det.bbox;
+          const x = Math.max(0, Math.round(bx));
+          const y = Math.max(0, Math.round(by));
+          const w = Math.min(width - x, Math.round(bw));
+          const h = Math.min(height - y, Math.round(bh));
+          if (w < 18 || h < 18) continue;
+
+          let mappedCat = COCO_DIRECT_MAP[cocoClass] || '';
+          let objConf = det.score;
+
+          // Disambiguate generic 'bottle' or 'cup' using cropped MobileNet V2 classification
+          if ((cocoClass === 'bottle' || cocoClass === 'cup' || !mappedCat) && mobilenetModel) {
+            try {
+              const cropCanvas = document.createElement('canvas');
+              cropCanvas.width = Math.max(64, w);
+              cropCanvas.height = Math.max(64, h);
+              const cropCtx = cropCanvas.getContext('2d');
+              if (cropCtx) {
+                cropCtx.drawImage(canvas, x, y, w, h, 0, 0, cropCanvas.width, cropCanvas.height);
+                const cropPreds = await mobilenetModel.classify(cropCanvas, 4);
+                for (const cp of cropPreds) {
+                  const cm = matchImageNetClass(cp.className);
+                  if (cm) {
+                    mappedCat = cm.category;
+                    objConf = Math.max(objConf, cp.probability);
+                    break;
+                  }
+                }
+              }
+            } catch {}
+          }
+
+          if (!mappedCat && cocoClass === 'bottle') mappedCat = 'plastic_bottles';
+          if (!mappedCat && cocoClass === 'cup') mappedCat = 'styrofoam_foam';
+
+          if (mappedCat && WASTE_TAXONOMY[mappedCat]) {
+            const tax = WASTE_TAXONOMY[mappedCat];
+            neuralCategoryPriors[mappedCat] = (neuralCategoryPriors[mappedCat] || 0) + objConf * 1.35;
+            const areaSqIn = Math.round(((w * h) / (width * height)) * 48.0 * 10) / 10;
+            cocoObjects.push({
+              id: `obj_${cocoObjects.length + 1}`,
+              label: tax.name,
+              detector_category: cocoClass,
+              confidence: Math.round(objConf * 1000) / 1000,
+              confidence_pct: `${Math.round(objConf * 100)}%`,
+              bbox: [x, y, w, h],
+              bbox_norm: [
+                Math.round((x / width) * 100) / 100,
+                Math.round((y / height) * 100) / 100,
+                Math.round((w / width) * 100) / 100,
+                Math.round((h / height) * 100) / 100
+              ],
+              category: tax.name,
+              waste_group: tax.group,
+              processing_type: tax.processing,
+              recommendation: tax.recommendation,
+              is_food: tax.group === 'Biodegradable' && !tax.subgroup.includes('Cellulose') && !tax.subgroup.includes('Horticultural'),
+              area_sq_in: areaSqIn,
+              coverage_pct: `${Math.round(((w * h) / (width * height)) * 100)}%`,
+              location_desc: `${cocoClass} (${areaSqIn} sq. in)`,
+              recyclability: tax.recyclable ? 'Recyclable / Compostable' : 'Specialized Facility Disposal'
+            });
           }
         }
       }
     } catch (e) {
       console.debug('[ClientAiEngine] Neural edge inference note:', e);
+    }
+
+    // Reject obvious non-waste digital screenshots / UI images when no waste/food objects were detected
+    if (isNonWasteOod && cocoObjects.length === 0 && Object.keys(neuralCategoryPriors).length === 0) {
+      return {
+        status: 'UNCERTAIN_RESULT',
+        analysis_id: analysisId,
+        analysis_type: requestedMode === 'freshness' ? 'freshness' : 'waste',
+        detected_class: 'uncertain',
+        detected_food: `Unsupported Non-Waste Image (${oodLabel})`,
+        display_name: `Unsupported Non-Waste Image (${oodLabel})`,
+        category: 'Unknown / Non-Waste',
+        confidence: 0.25,
+        confidence_pct: '25%',
+        waste_group: 'Unknown',
+        recommendation: 'Image appears to be a screen/UI capture or non-waste document. Please upload or capture a clear photo of food or waste.',
+        model_version: 'MobileNetV2 + COCO-SSD OOD Guard',
+        probabilities: {},
+        suggestions: [
+          'Capture or upload a real photo of a food item, bottle, can, packaging, or waste specimen',
+          'Avoid screenshots, text documents, or cluttered backgrounds'
+        ]
+      };
+    }
+
+    // 1.5b: Light Filename Tie-Breaker ONLY when neural models produced zero category priors
+    if (options.filename && Object.keys(neuralCategoryPriors).length === 0) {
+      const fn = options.filename.toLowerCase();
+      const filenameKeywords: Array<{ keywords: string[]; category: string }> = [
+        { keywords: ['burger', 'fries', 'french_fries', 'junk_food', 'fast_food', 'pizza', 'hotdog', 'sandwich'], category: 'fast_food_junk_food' },
+        { keywords: ['plastic_bottle', 'water_bottle', 'pet_bottle'], category: 'plastic_bottles' },
+        { keywords: ['beer_can', 'soda_can', 'tin_can', 'aluminum_can', 'metal_can'], category: 'metal_cans_tins' },
+        { keywords: ['plastic_bag', 'grocery_bag', 'garbage_bag'], category: 'plastic_bags_wrappers' },
+        { keywords: ['cardboard', 'carton', 'paper_waste'], category: 'paper_cardboard_waste' },
+        { keywords: ['glass_bottle', 'wine_bottle', 'glass_jar'], category: 'glass_containers' },
+        { keywords: ['ewaste', 'cellphone', 'laptop', 'keyboard'], category: 'electronic_ewaste' },
+        { keywords: ['battery'], category: 'hazardous_chemical' },
+        { keywords: ['leaf_waste', 'garden_waste'], category: 'leaf_garden_waste' },
+        { keywords: ['wood_waste', 'timber'], category: 'wood_timber_scrap' },
+        { keywords: ['food_waste', 'cooked_food'], category: 'organic_food_waste' }
+      ];
+
+      for (const item of filenameKeywords) {
+        if (item.keywords.some((kw) => fn.includes(kw))) {
+          neuralCategoryPriors[item.category] = 0.35;
+          break;
+        }
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1117,7 +1303,7 @@ export class ClientAiEngine {
     // -----------------------------------------------------------------------
     // STEP 3: SPATIAL OBJECT CLUSTERING & MULTI-OBJECT BOUNDING BOX GENERATION
     // -----------------------------------------------------------------------
-    const detectedObjects: DetectedVisionObject[] = this.clusterCellsIntoObjects(
+    const clusteredObjects: DetectedVisionObject[] = this.clusterCellsIntoObjects(
       cellClassGrid,
       GRID_ROWS,
       GRID_COLS,
@@ -1127,6 +1313,7 @@ export class ClientAiEngine {
       height,
       CELL_AREA_SQ_IN
     );
+    const detectedObjects: DetectedVisionObject[] = cocoObjects.length > 0 ? cocoObjects : clusteredObjects;
 
     // Initial Global Spatial Metrics from grid
     const rawBioPct = Math.round((bioCellsCount / Math.max(1, activeWasteCells)) * 1000) / 10;
@@ -1138,8 +1325,8 @@ export class ClientAiEngine {
     // Fuse deep neural semantic priors into overall category totals
     Object.entries(neuralCategoryPriors).forEach(([catId, priorWeight]) => {
       if (WASTE_TAXONOMY[catId]) {
-        // Deep neural semantic classification evidence weight
-        categoryTotals[catId] = (categoryTotals[catId] || 0) + Math.round(priorWeight * 12);
+        // Strong neural classification evidence weight
+        categoryTotals[catId] = (categoryTotals[catId] || 0) + Math.round(priorWeight * 24);
       }
     });
 
@@ -1151,6 +1338,38 @@ export class ClientAiEngine {
     const defaultFallbackCat = isWasteMode ? 'plastic_bottles' : 'organic_food_waste';
     const primaryCategoryId = sortedCategories.length > 0 ? sortedCategories[0][0] : defaultFallbackCat;
     const primaryTaxonomy = WASTE_TAXONOMY[primaryCategoryId] || WASTE_TAXONOMY[defaultFallbackCat];
+
+    const totalCategoryScore = sortedCategories.reduce((s, [, v]) => s + v, 0);
+    const topCategoryShare = totalCategoryScore > 0 ? sortedCategories[0][1] / totalCategoryScore : 0;
+    const hasNeuralEvidence = (neuralCategoryPriors[primaryCategoryId] || 0) > 0.20 || cocoObjects.length > 0;
+    const avgGridConf = gridCells.filter((c) => !c.is_background).reduce((s, c) => s + c.confidence, 0) / Math.max(1, activeWasteCells);
+
+    const rawConfidence = hasNeuralEvidence
+      ? Math.min(0.98, Math.max(0.55, topCategoryShare * 0.65 + Math.min(0.38, (neuralCategoryPriors[primaryCategoryId] || 0) * 0.35)))
+      : Math.min(0.92, topCategoryShare * 0.55 + avgGridConf * 0.35);
+
+    if (rawConfidence < 0.48 && !hasNeuralEvidence) {
+      return {
+        status: 'UNCERTAIN_RESULT',
+        analysis_id: analysisId,
+        analysis_type: requestedMode === 'freshness' ? 'freshness' : 'waste',
+        detected_class: 'uncertain',
+        detected_food: 'Unknown / Uncertain Specimen',
+        display_name: 'Unknown / Uncertain Specimen',
+        category: 'Unknown / Unsupported',
+        confidence: Math.round(rawConfidence * 1000) / 1000,
+        confidence_pct: `${Math.round(rawConfidence * 100)}%`,
+        waste_group: 'Unknown',
+        recommendation: 'Object could not be reliably classified. Capture a clearer close-up against a plain background.',
+        model_version: 'MobileNetV2 + COCO-SSD Edge Engine',
+        probabilities: {},
+        suggestions: [
+          'Center the waste or food item clearly in the frame',
+          'Use bright, even lighting without clutter',
+          'Connect a live PyTorch backend for GPU deep learning classification'
+        ]
+      };
+    }
 
     // Compute updated bio vs non-bio stream percentages across all evidence
     const totalBioSum = Object.entries(categoryTotals)
@@ -1211,14 +1430,14 @@ export class ClientAiEngine {
     };
 
     // Probabilities calculation across all 18 classes
-    const totalAssignedCells = Math.max(1, activeWasteCells);
+    const totalScoreAll = Math.max(1, sortedCategories.reduce((s, [, v]) => s + v, 0));
     const probabilities: Record<string, number> = {};
     Object.entries(WASTE_TAXONOMY).forEach(([catId]) => {
-      const cellCount = categoryTotals[catId] || 0;
-      probabilities[catId] = Math.round(((cellCount + 0.05) / (totalAssignedCells + 0.9)) * 1000) / 1000;
+      const catScore = categoryTotals[catId] || 0;
+      probabilities[catId] = Math.round((catScore / totalScoreAll) * 1000) / 1000;
     });
 
-    const primaryConfidence = Math.min(0.98, Math.max(0.74, (categoryTotals[primaryCategoryId] || 1) / totalAssignedCells + 0.35));
+    const primaryConfidence = Math.round(rawConfidence * 1000) / 1000;
 
     // Check Produce Freshness vs Waste Routing
     const isProduceMode = requestedMode === 'freshness';
@@ -1319,10 +1538,9 @@ export class ClientAiEngine {
     }
 
     // Build Top Predictions List
-    const topPreds = sortedCategories.slice(0, 4).map(([catId]) => {
+    const topPreds = sortedCategories.slice(0, 4).map(([catId, score]) => {
       const tax = WASTE_TAXONOMY[catId];
-      const count = categoryTotals[catId] || 0;
-      const conf = Math.min(0.98, Math.round(((count / totalAssignedCells) * 0.85 + 0.15) * 100) / 100);
+      const conf = Math.min(0.98, Math.round((score / totalScoreAll) * 100) / 100);
       return {
         class: catId,
         confidence: conf,
@@ -1504,8 +1722,12 @@ export class ClientAiEngine {
         if (s < 0.20 && v >= 0.65 && !isWarmFoodHue) {
           greaseproofPaperCount++;
         }
-        // Mold & Fungal Decay
-        if ((h >= 100 && h <= 210 && s >= 0.08 && s <= 0.38 && v >= 0.38 && v <= 0.82) || (v < 0.22 && s < 0.25)) {
+        // Mold, Penicillium blue-green spore patches, & dark brown/black fruit rot
+        if (
+          (h >= 100 && h <= 210 && s >= 0.08 && s <= 0.42 && v >= 0.32 && v <= 0.82) ||
+          (v < 0.24 && s < 0.35) ||
+          (h >= 12 && h <= 50 && s >= 0.22 && s <= 0.70 && v >= 0.08 && v <= 0.30)
+        ) {
           moldMyceliumCount++;
         }
         // Kraft Cardboard & Wood Cellulose
@@ -1674,82 +1896,61 @@ export class ClientAiEngine {
         ? ((moldMyceliumCount / validSamples) * 3.5 + (avgEdge > 30 ? 0.45 : 0)) * saliency
         : 0),
 
-      // NON-BIODEGRADABLE MATERIALS & RECYCLABLES (Strictly zeroed out when cell contains food pigments)
-      plastic_bottles: (!isFoodPigment
-        ? ((clearPetCount / validSamples) * 3.2 +
-           (specularCount / validSamples) * 3.5 +
-           (syntheticCyanCount / validSamples) * 2.8 +
-           (avgEdge > 14 ? 0.45 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      // NON-BIODEGRADABLE MATERIALS & RECYCLABLES
+      // Note: Do NOT zero out non-biodegradable materials on warm hues (red soda cans, amber glass, copper e-waste, yellow plastic bags all have warm hues!)
+      plastic_bottles: (((clearPetCount / validSamples) * 3.0 +
+         (specularCount / validSamples) * 3.2 +
+         (syntheticCyanCount / validSamples) * 2.8 +
+         (avgEdge > 14 ? 0.35 : 0)) * saliency * nonBioMultiplier),
 
-      plastic_bags_wrappers: (!isFoodPigment
-        ? ((specularCount > 0 || (avgEdge > 22 && cookedBrownCount < validSamples * 0.20))
-            ? ((thinFilmInkCount / validSamples) * 2.5 +
-               (plasticCreaseCount / validSamples) * 2.2 +
-               (avgEdge > 20 ? 0.45 : 0) +
-               (specularCount > 0 ? 0.40 : 0))
-            : 0) * saliency * nonBioMultiplier
-        : 0),
+      plastic_bags_wrappers: (((specularCount > 0 || (avgEdge > 22 && cookedBrownCount < validSamples * 0.25))
+          ? ((thinFilmInkCount / validSamples) * 2.4 +
+             (plasticCreaseCount / validSamples) * 2.2 +
+             (avgEdge > 20 ? 0.35 : 0) +
+             (specularCount > 0 ? 0.35 : 0))
+          : 0) * saliency * nonBioMultiplier),
 
-      rigid_plastic_containers: (!isFoodPigment
-        ? ((rigidPolymerCount / validSamples) * 2.5 +
-           (specularCount / validSamples) * 2.2 +
-           (avgEdge > 12 ? 0.40 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      rigid_plastic_containers: (((rigidPolymerCount / validSamples) * 2.4 +
+         (specularCount / validSamples) * 2.0 +
+         (avgEdge > 12 ? 0.30 : 0)) * saliency * nonBioMultiplier),
 
-      metal_cans_tins: (!isFoodPigment
-        ? ((metallicSheenCount / validSamples) * 3.5 +
-           (beverageCanCount / validSamples) * 3.2 +
-           (specularCount / validSamples) * 3.0 +
-           (avgEdge > 16 ? 0.45 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      metal_cans_tins: (((metallicSheenCount / validSamples) * 3.4 +
+         (beverageCanCount / validSamples) * 3.2 +
+         (specularCount / validSamples) * 2.8 +
+         (avgEdge > 16 ? 0.35 : 0)) * saliency * nonBioMultiplier),
 
-      glass_containers: (!isFoodPigment
-        ? ((glassVitreousCount / validSamples) * 3.2 +
-           (specularCount > 2 ? (specularCount / validSamples) * 3.5 : 0) +
-           (avgEdge > 14 ? 0.40 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      glass_containers: (((glassVitreousCount / validSamples) * 3.0 +
+         (specularCount > 2 ? (specularCount / validSamples) * 3.2 : 0) +
+         (avgEdge > 14 ? 0.30 : 0)) * saliency * nonBioMultiplier),
 
-      electronic_ewaste: (!isFoodPigment
-        ? ((darkEwasteCount / validSamples) * 3.5 +
-           ((darkEwasteCount > 0 || metallicContactCount > 0) ? (pcbGreenCount / validSamples) * 3.5 + (pcbBlueCount / validSamples) * 3.5 : 0) +
-           (metallicContactCount / validSamples) * 3.2 +
-           (avgEdge > 16 ? 0.50 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      electronic_ewaste: (((darkEwasteCount / validSamples) * 3.2 +
+         ((darkEwasteCount > 0 || metallicContactCount > 0) ? (pcbGreenCount / validSamples) * 3.4 + (pcbBlueCount / validSamples) * 3.4 : 0) +
+         (metallicContactCount / validSamples) * 3.0 +
+         (avgEdge > 16 ? 0.40 : 0)) * saliency * nonBioMultiplier),
 
-      styrofoam_foam: (!isFoodPigment
-        ? ((styrofoamWhiteCount / validSamples) * 4.5 +
-           (specularCount === 0 && styrofoamWhiteCount >= validSamples * 0.35 ? 0.65 : 0) +
-           (avgEdge > 5 ? 0.60 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      styrofoam_foam: (((styrofoamWhiteCount / validSamples) * 4.2 +
+         (specularCount === 0 && styrofoamWhiteCount >= validSamples * 0.35 ? 0.55 : 0) +
+         (avgEdge > 5 ? 0.40 : 0)) * saliency * nonBioMultiplier),
 
-      hazardous_chemical: (!isFoodPigment
-        ? ((darkEwasteCount / validSamples) * 2.2 +
-           (thinFilmInkCount / validSamples) * 2.2 +
-           (metallicContactCount / validSamples) * 2.5) * saliency * nonBioMultiplier
-        : 0),
+      hazardous_chemical: (((darkEwasteCount / validSamples) * 2.0 +
+         (thinFilmInkCount / validSamples) * 2.0 +
+         (metallicContactCount / validSamples) * 2.4) * saliency * nonBioMultiplier),
 
-      composite_packaging: (!isFoodPigment
-        ? ((compositeCartonCount / validSamples) * 3.0 +
-           (avgEdge > 16 ? 0.40 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      composite_packaging: (((compositeCartonCount / validSamples) * 2.8 +
+         (avgEdge > 16 ? 0.30 : 0)) * saliency * nonBioMultiplier),
 
-      textiles_fabric_waste: (!isFoodPigment
-        ? ((textileClothCount / validSamples) * 3.2 +
-           (avgEdge >= 12 && avgEdge <= 36 ? 0.45 : 0)) * saliency * nonBioMultiplier
-        : 0),
+      textiles_fabric_waste: (((textileClothCount / validSamples) * 3.0 +
+         (avgEdge >= 12 && avgEdge <= 36 ? 0.35 : 0)) * saliency * nonBioMultiplier),
 
-      medical_sanitary_waste: (!isFoodPigment
-        ? ((medicalMaskCount / validSamples) * 3.6 +
-           (avgEdge > 14 ? 0.40 : 0)) * saliency * nonBioMultiplier
-        : 0)
+      medical_sanitary_waste: (((medicalMaskCount / validSamples) * 3.4 +
+         (avgEdge > 14 ? 0.30 : 0)) * saliency * nonBioMultiplier)
     };
 
-    // Deep Learning Neural Prior Fusion: boost cell score using MobileNet classification probability
+    // Deep Learning Neural Prior Fusion: boost cell score using MobileNet + COCO-SSD neural probability
     if (neuralPriors) {
       Object.entries(neuralPriors).forEach(([cat, prior]) => {
         if (cellScores[cat] !== undefined) {
-          cellScores[cat] += prior * 2.5 * saliency;
+          cellScores[cat] += prior * 3.5 * saliency;
         }
       });
     }
@@ -1767,7 +1968,7 @@ export class ClientAiEngine {
     });
 
     const tax = WASTE_TAXONOMY[topCat] || WASTE_TAXONOMY[defaultFallback];
-    const conf = Math.min(0.98, Math.max(0.70, topScore * 0.4 + 0.65));
+    const conf = Math.min(0.98, Math.max(0.32, topScore * 0.25 + 0.35));
 
     return {
       category: topCat,

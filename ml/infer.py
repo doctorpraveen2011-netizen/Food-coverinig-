@@ -323,16 +323,15 @@ class WasteClassifier:
         self.margin_threshold = float(self.uncertainty_policy.get("margin_threshold", 0.08))
 
     def load_model(self):
-        weights_path = WASTE_DIR / "waste_model.pth"
-        if not weights_path.exists():
-            weights_path = MODELS_DIR / "waste_classifier_best.pth"
+        candidates = [WASTE_DIR / "waste_model.pth", MODELS_DIR / "waste_classifier_best.pth"]
+        existing_candidates = [p for p in candidates if p.exists()]
 
-        if not weights_path.exists():
+        if not existing_candidates:
             print("Waste model loaded: false")
-            print(f"Model path: {weights_path}")
+            print(f"Model path: {candidates[0]}")
             print("Architecture: MobileNetV3-Large")
             print(f"Device: {str(self.device).upper()}")
-            raise FileNotFoundError(f"[CRITICAL] Waste model checkpoint missing: {weights_path}")
+            raise FileNotFoundError(f"[CRITICAL] Waste model checkpoint missing: {candidates[0]}")
 
         model = models.mobilenet_v3_large(weights=None)
         in_features = model.classifier[3].in_features
@@ -341,14 +340,23 @@ class WasteClassifier:
             nn.Linear(in_features, len(self.classes))
         )
 
-        try:
-            state_dict = torch.load(weights_path, map_location=self.device)
-            model.load_state_dict(state_dict)
-        except Exception as e:
+        weights_path = None
+        last_error = None
+        for candidate in existing_candidates:
+            try:
+                state_dict = torch.load(candidate, map_location=self.device)
+                model.load_state_dict(state_dict)
+                weights_path = candidate
+                break
+            except Exception as e:
+                last_error = e
+                print(f"[WARNING] Failed to load waste checkpoint {candidate}: {e}")
+
+        if weights_path is None:
             print("Waste model loaded: false")
-            print(f"Model path: {weights_path}")
+            print(f"Model path: {existing_candidates[-1]}")
             print("Architecture: MobileNetV3-Large")
-            raise RuntimeError(f"[CRITICAL] Waste model checkpoint is incompatible: {e}")
+            raise RuntimeError(f"[CRITICAL] Waste model checkpoint is incompatible: {last_error}")
 
         num_outputs = model.classifier[3][1].out_features
         num_labels = len(self.classes)
@@ -791,10 +799,26 @@ class AIRouter:
         if mode == "waste":
             vision_res = self.vision_detector.detect_and_classify(pil_img, filename=filename)
             vision_res["quality_details"] = quality_check
-            # Also attach single-crop top predictions for explainability
             waste_single = self.waste_classifier.predict(pil_img)
+
+            # If both detector and single-crop classifier are uncertain, return explicit uncertain status
+            if vision_res.get("status") == "LOW_CONFIDENCE" and waste_single.get("status") == "uncertain":
+                waste_single["quality_details"] = quality_check
+                waste_single["detected_objects"] = vision_res.get("detected_objects", [])
+                return waste_single
+
+            # If detector was uncertain on a crop, but full-image PyTorch waste classifier is confident, prefer full-image PyTorch result
+            if vision_res.get("status") == "LOW_CONFIDENCE" and waste_single.get("status") == "SUCCESS":
+                waste_single["quality_details"] = quality_check
+                waste_single["detected_objects"] = vision_res.get("detected_objects", [])
+                waste_single["scene_summary"] = vision_res.get("scene_summary", {})
+                return waste_single
+
+            vision_res["mode"] = "waste"
             vision_res["top_predictions"] = waste_single.get("top_predictions", [])
             vision_res["probabilities"] = waste_single.get("probabilities", {})
+            vision_res["bio_probability"] = waste_single.get("bio_probability")
+            vision_res["non_bio_probability"] = waste_single.get("non_bio_probability")
             vision_res["gradcam_image"] = waste_single.get("gradcam_image")
             return vision_res
 
@@ -867,32 +891,44 @@ class AIRouter:
         vision_res["quality_details"] = quality_check
         primary_obj = vision_res.get("primary_object", {})
 
-        # If primary object is whole fruit, check freshness
-        if primary_obj.get("detector_category") in ["apple", "banana", "orange"]:
+        # If primary object is whole fruit (detected by Faster R-CNN or ImageNet FoodInspector), check freshness
+        is_coco_fruit = primary_obj.get("detector_category") in ["apple", "banana", "orange"]
+        inspect_auto = self.food_inspector.check_is_fruit(pil_img) if not is_coco_fruit else {"is_fruit": True, "fruit_conf": 1.0}
+        if is_coco_fruit or (inspect_auto["is_fruit"] and inspect_auto["fruit_conf"] >= 0.65):
             fresh_res = self.freshness_classifier.predict(pil_img)
             fresh_res["quality_details"] = quality_check
             fresh_res["detected_objects"] = vision_res.get("detected_objects", [])
             fresh_res["scene_summary"] = vision_res.get("scene_summary", {})
             return fresh_res
 
+        waste_single = self.waste_classifier.predict(pil_img)
+
         # If broad food waste detected (Burger, fries, sandwich, pizza, leftovers)
-        if primary_obj.get("is_food"):
-            waste_single = self.waste_classifier.predict(pil_img)
+        if primary_obj.get("is_food") and not primary_obj.get("low_confidence"):
+            vision_res["mode"] = "waste"
             vision_res["top_predictions"] = waste_single.get("top_predictions", [])
             vision_res["probabilities"] = waste_single.get("probabilities", {})
+            vision_res["bio_probability"] = waste_single.get("bio_probability")
+            vision_res["non_bio_probability"] = waste_single.get("non_bio_probability")
             vision_res["gradcam_image"] = waste_single.get("gradcam_image")
             return vision_res
 
         # If solid waste material detected with sufficient confidence
-        if primary_obj.get("confidence", 0) >= 0.48:
-            waste_single = self.waste_classifier.predict(pil_img)
+        if primary_obj.get("confidence", 0) >= 0.48 and not primary_obj.get("low_confidence"):
+            vision_res["mode"] = "waste"
             vision_res["top_predictions"] = waste_single.get("top_predictions", [])
             vision_res["probabilities"] = waste_single.get("probabilities", {})
+            vision_res["bio_probability"] = waste_single.get("bio_probability")
+            vision_res["non_bio_probability"] = waste_single.get("non_bio_probability")
             vision_res["gradcam_image"] = waste_single.get("gradcam_image")
             return vision_res
 
-        # Low confidence -> Flag as status "uncertain" (Step 8)
-        waste_single = self.waste_classifier.predict(pil_img)
+        # If vision detector was uncertain, check if single-crop PyTorch classifier has high confidence
+        if waste_single.get("status") == "SUCCESS" and waste_single.get("confidence_score", 0.0) >= 0.70:
+            waste_single["quality_details"] = quality_check
+            waste_single["detected_objects"] = vision_res.get("detected_objects", [])
+            waste_single["scene_summary"] = vision_res.get("scene_summary", {})
+            return waste_single
         actual_conf = primary_obj.get("confidence") or waste_single.get("confidence_score") or 0.0
         actual_pct = f"{round(float(actual_conf) * 100, 1)}%" if actual_conf > 0 else "0.0%"
         return {

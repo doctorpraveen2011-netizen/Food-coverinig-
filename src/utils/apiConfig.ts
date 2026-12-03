@@ -3,12 +3,31 @@
  * Handles seamless hybrid operation between Localhost, Live Deployed Backends, and Static GitHub Pages
  */
 
+function isStaticFrontendHost(url: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.endsWith('.github.io')) return true;
+    if (typeof window !== 'undefined' && !isLocalhost() && parsed.origin === window.location.origin) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 export function getBackendUrl(): string {
   // 1. Check custom user-configured backend URL stored in localStorage
   if (typeof window !== 'undefined') {
     const custom = localStorage.getItem('fc_backend_url');
     if (custom && custom.trim()) {
-      return custom.trim().replace(/\/+$/, '');
+      const cleaned = custom.trim().replace(/\/+$/, '');
+      if (isStaticFrontendHost(cleaned)) {
+        localStorage.removeItem('fc_backend_url');
+      } else {
+        return cleaned;
+      }
     }
   }
 
@@ -16,10 +35,12 @@ export function getBackendUrl(): string {
   if (import.meta.env.VITE_BACKEND_URL) {
     const envUrl = String(import.meta.env.VITE_BACKEND_URL).trim();
     if (envUrl && envUrl !== 'undefined') {
-      if (envUrl.startsWith('http://') || envUrl.startsWith('https://')) {
-        return envUrl.replace(/\/+$/, '');
+      const normalized = (envUrl.startsWith('http://') || envUrl.startsWith('https://'))
+        ? envUrl.replace(/\/+$/, '')
+        : `https://${envUrl}`.replace(/\/+$/, '');
+      if (!isStaticFrontendHost(normalized)) {
+        return normalized;
       }
-      return `https://${envUrl}`.replace(/\/+$/, '');
     }
   }
 
@@ -187,11 +208,16 @@ export async function testBackendConnection(url: string): Promise<{
       signal: AbortSignal.timeout(4000)
     });
     const latencyMs = Math.round(performance.now() - start);
-    if (res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
       return { ok: true, latencyMs, service: data.service || 'FoodCovering PyTorch Inference Server' };
     }
-    return { ok: true, latencyMs, service: `Connected (HTTP ${res.status})` };
+    return {
+      ok: false,
+      latencyMs,
+      error: `Endpoint returned HTTP ${res.status} (not a valid FoodCovering JSON API)`
+    };
   } catch (err: any) {
     return { ok: false, latencyMs: 0, error: err?.message || 'Network unreachable or CORS blocked' };
   }
