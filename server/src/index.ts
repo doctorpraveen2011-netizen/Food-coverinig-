@@ -15,7 +15,7 @@ import { supermarketRouter } from './routes/supermarketRoutes';
 import { adminRouter } from './routes/adminRoutes';
 import { db } from './db';
 import { verifyToken } from './auth';
-import { ScanRecord, WasteAnalysisRecord, AiAnalysisRecord } from './types';
+import { ScanRecord, WasteAnalysisRecord, AiAnalysisRecord, ComplaintRecord } from './types';
 import { generateSensorTelemetry } from './sensorService';
 import { normalizePhone } from './utils/phoneUtils';
 import { telecomService } from './services/telecomService';
@@ -82,7 +82,7 @@ app.post(['/api/telecom/hangup', '/api/v1/telecom/hangup'], (req, res) => {
   });
 });
 
-import { setSocketServer, registerLegacyComplaintSync, registerUserCascadeHandler } from './events';
+import { setSocketServer, registerLegacyComplaintSync, registerUserCascadeHandler, syncToLegacyComplaints } from './events';
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -2608,7 +2608,7 @@ app.post(['/api/ai/analyze', '/api/v1/analyze', '/api/ai/waste/analyze', '/api/v
           purchaseLocation: 'FreshMart Supermarkets, Central Market',
           incidentLocation: 'Produce Cold Chain Storage, Sector 2',
           purchaseDate: new Date().toISOString().split('T')[0],
-          description: `[AI Deep Learning Spoilage Detection]: Neural network (${record.model_version}) detected ${detectedFood} as SPOILED with ${confPct} confidence. Recommendation: ${recommendation}. IoT Chamber Telemetry: NH3=${sensorTelemetry.ammonia_ppm}ppm, TVOC=${sensorTelemetry.tvoc_ppb}ppb, Temp=${sensorTelemetry.temperature_c}°C. Dispatched to FreshMart Supermarkets Store Lead for immediate quarantine.`,
+          description: `[AI Deep Learning Spoilage Detection]: Neural network (${record.model_version}) detected ${detectedFood} as SPOILED with ${confPct} confidence. Recommendation: ${recommendation}. ${sensorTelemetry.available ? `IoT Chamber Telemetry: Temp=${sensorTelemetry.temperature}°C, VOC=${sensorTelemetry.vocPpm}ppm, C2H4=${sensorTelemetry.ethylenePpm}ppm.` : 'Visual inspection evidence attached.'} Dispatched to FreshMart Supermarkets Store Lead for immediate quarantine.`,
           priority: 'High',
           status: 'Under Investigation',
           assignedOfficer: 'Sarah Connor (Senior Food Safety Inspector)',
@@ -2678,9 +2678,14 @@ app.post(['/api/ai/analyze', '/api/v1/analyze', '/api/ai/waste/analyze', '/api/v
         analysis_type: 'freshness',
         detected_item: detectedFood,
         detected_food: detectedFood,
+        display_name: detectedFood,
         primary_category: 'Food',
         category: 'Food',
         waste_group: 'Biodegradable',
+        bio_percentage: 100,
+        non_bio_percentage: 0,
+        detected_objects: mlData.detected_objects || [],
+        scene_summary: mlData.scene_summary || null,
         visual_freshness: freshness,
         prediction: freshness.toLowerCase(),
         freshness: freshness,
